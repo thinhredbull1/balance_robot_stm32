@@ -49,6 +49,12 @@
 #define MPU6050_ADDR 0xD0
 const uint16_t i2c_timeout = 100;
 const double Accel_Z_corrector = 14418.0;
+
+// Gyro zero-rate bias in deg/s, measured by MPU6050_Calibrate()
+static float gyroBiasX = 0.0f, gyroBiasY = 0.0f, gyroBiasZ = 0.0f;
+
+#define CALIB_SAMPLES      500    // ~1 s at 2 ms spacing
+#define CALIB_MAX_RANGE    150    // raw LSB (~1.1 deg/s): larger spread = robot was moving
 uint8_t MPU6050_Init(I2C_HandleTypeDef *I2Cx)
 {
     uint8_t check;
@@ -80,6 +86,41 @@ uint8_t MPU6050_Init(I2C_HandleTypeDef *I2Cx)
         return 0;
     }
     return check;
+}
+
+/*
+ * Average the gyro while the robot is held still and store it as bias.
+ * Returns 0 = OK, 1 = I2C error, 2 = robot moved during calibration (bias NOT updated).
+ */
+uint8_t MPU6050_Calibrate(I2C_HandleTypeDef *I2Cx)
+{
+    int32_t sum[3] = {0, 0, 0};
+    int16_t mn[3] = {32767, 32767, 32767};
+    int16_t mx[3] = {-32768, -32768, -32768};
+    uint8_t d[6];
+
+    for (int i = 0; i < CALIB_SAMPLES; i++)
+    {
+        if (HAL_I2C_Mem_Read(I2Cx, MPU6050_ADDR, GYRO_XOUT_H_REG, 1, d, 6, i2c_timeout) != HAL_OK)
+            return 1;
+        for (int a = 0; a < 3; a++)
+        {
+            int16_t v = (int16_t)(d[2 * a] << 8 | d[2 * a + 1]);
+            sum[a] += v;
+            if (v < mn[a]) mn[a] = v;
+            if (v > mx[a]) mx[a] = v;
+        }
+        HAL_Delay(2);
+    }
+
+    for (int a = 0; a < 3; a++)
+        if ((mx[a] - mn[a]) > CALIB_MAX_RANGE)
+            return 2;
+
+    gyroBiasX = (float)sum[0] / CALIB_SAMPLES / 131.0f;
+    gyroBiasY = (float)sum[1] / CALIB_SAMPLES / 131.0f;
+    gyroBiasZ = (float)sum[2] / CALIB_SAMPLES / 131.0f;
+    return 0;
 }
 
 void MPU6050_Read_Accel(I2C_HandleTypeDef *I2Cx, MPU6050_t *DataStruct)
@@ -173,9 +214,9 @@ void MPU6050_Read_All(I2C_HandleTypeDef *I2Cx, MPU6050_t *DataStruct)
     DataStruct->Temperature = (float)temp / 340.0f + 36.53f;
 
     // Convert gyroscope (deg/s)
-    DataStruct->Gx = DataStruct->Gyro_X_RAW / 131.0f;
-    DataStruct->Gy = DataStruct->Gyro_Y_RAW / 131.0f;
-    DataStruct->Gz = DataStruct->Gyro_Z_RAW / 131.0f;
+    DataStruct->Gx = DataStruct->Gyro_X_RAW / 131.0f - gyroBiasX;
+    DataStruct->Gy = DataStruct->Gyro_Y_RAW / 131.0f - gyroBiasY;
+    DataStruct->Gz = DataStruct->Gyro_Z_RAW / 131.0f - gyroBiasZ;
 
     // Calculate dt
     // Microsecond-accurate dt from the DWT cycle counter (enabled in main.c)

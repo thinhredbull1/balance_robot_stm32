@@ -32,6 +32,7 @@
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
 uint8_t check_status;
+uint8_t calib_status = 3;   /* 0 ok, 1 I2C error, 2 moved, 3 not run */
 int32_t encoder1_count = 0;
 int32_t encoder2_count = 0;
 
@@ -563,11 +564,19 @@ int main(void)
   /* MPU6050 */
   check_status = MPU6050_Init(&hi2c1);
 
+  /* Gyro bias calibration: keep the robot still for ~1 s after power-up.
+   * Retries if it was moving; after 5 failures it runs uncalibrated. */
+  calib_status = 3;
+  for (uint8_t try = 0; try < 5 && calib_status != 0; try++)
+      calib_status = MPU6050_Calibrate(&hi2c1);
+
   /* UART2: interrupt driven TX (ring buffer) + RX line parser */
   HAL_NVIC_SetPriority(USART2_IRQn, 1, 0);   /* below TIM4 (prio 0) */
   HAL_NVIC_EnableIRQ(USART2_IRQn);
   HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
   Uart_Write("\r\nBalance robot ready. '?' = list params\r\n", 42);
+  if (calib_status == 0) Uart_Write("IMU calib OK\r\n", 14);
+  else                   Uart_Write("IMU calib FAILED (moved?)\r\n", 27);
 
   /* TIM4 -> 40 kHz (25 us). If you regenerate with CubeMX set TIM4 Period = 24 there. */
   __HAL_TIM_SET_AUTORELOAD(&htim4, TIM4_ARR);
