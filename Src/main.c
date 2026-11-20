@@ -23,12 +23,14 @@
 /* USER CODE BEGIN Includes */
 #include "stdio.h"
 #include "string.h"
+#include "stdlib.h"
+#include "ctype.h"
+#include "math.h"
 #include "MPU6050.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-float gx, gy, gz,watchTime;
 uint8_t check_status;
 int32_t encoder1_count = 0;
 int32_t encoder2_count = 0;
@@ -38,32 +40,85 @@ int16_t encoder2_delta = 0;
 
 int16_t encoder1_previous = 0;
 int16_t encoder2_previous = 0;
-char msg[64];
-float rpm1 = 0;
-float rpm2 = 0;
-#define PWM_MAX 100
-
-volatile uint8_t pwm_counter = 0;
-
-volatile uint8_t motor1_duty = 0;
-volatile uint8_t motor2_duty = 0;
-
-volatile int8_t motor1_dir = 0;
-volatile int8_t motor2_dir = 0;
-volatile uint32_t timer4_ticks = 0;
-
-uint32_t control_tick = 0;
-
-float pitch = 0.0f;
-float roll = 0.0f;
-
 float rpm1 = 0.0f;
 float rpm2 = 0.0f;
 
-#define PWM_MAX 100
-#define CONTROL_PERIOD 5
-volatile uint8_t timer4_flag = 0;
-HAL_StatusTypeDef i2c_status;
+/* ---------------- Timing ----------------
+ * TIM4 runs at 40 kHz (25 us). It does 3 jobs:
+ *   1) software PWM for L298N IN1..IN4  (40 steps -> 1 kHz PWM, 2.5 % resolution)
+ *   2) 200 Hz tick  -> angle loop   (every 200 TIM4 ticks = 5 ms)
+ *   3) 20  Hz tick  -> position loop (every 10th angle tick = 50 ms)
+ * The ticks come from the hardware timer, NOT from HAL_GetTick/UART, so UART
+ * traffic can never shift the loop period. The heavy work (I2C, PID, printf) is
+ * done in main loop, UART uses interrupts + ring buffer so it never blocks.
+ */
+#define PWM_STEPS        40u      /* TIM4 ticks per PWM period            */
+#define TIM4_ARR         24u      /* (71+1)*(24+1)/72MHz = 25 us          */
+#define TICKS_PER_CTRL   200u     /* 200 * 25 us = 5 ms  -> 200 Hz        */
+#define POS_DIV          10u      /* 200 Hz / 10 = 20 Hz                  */
+#define ANGLE_DT         0.005f
+#define POS_DT           0.050f
+
+volatile uint8_t  pwm_counter = 0;
+volatile uint8_t  motor1_thr = 0;     /* on-time in TIM4 ticks (0..PWM_STEPS) */
+volatile uint8_t  motor2_thr = 0;
+volatile int8_t   motor1_dir = 0;
+volatile int8_t   motor2_dir = 0;
+
+static uint16_t   sched_cnt = 0;
+static uint8_t    pos_div = 0;
+volatile uint8_t  tick_flags = 0;     /* bit0 = 200 Hz tick, bit1 = 20 Hz tick */
+volatile uint32_t ctrl_overrun = 0;   /* 200 Hz step not finished in time      */
+volatile uint32_t tick_count = 0;
+uint32_t step_us = 0, step_us_max = 0;
+
+/* ---------------- Motor ---------------- */
+#define MOTOR1_SIGN      (1)          /* flip to -1 if a wheel spins backwards */
+#define MOTOR2_SIGN      (1)
+float motor_dz = 0.0f;                /* dead-zone compensation, % (tune: dz=) */
+
+/* ---------------- PID ---------------- */
+typedef struct {
+    float kp, ki, kd;
+    float integ;      /* already multiplied by ki */
+    float i_max;
+    float out_max;
+} PID_t;
+
+/* inner: angle (deg) -> motor % ; derivative uses gyro rate directly */
+PID_t pid_ang = { 8.0f, 0.0f, 0.3f, 0.0f, 30.0f, 100.0f };
+/* outer: position (encoder counts) -> angle setpoint (deg); D uses velocity */
+#define ANGLE_SP_MAX     8.0f
+PID_t pid_pos = { 0.0f, 0.0f, 0.0f, 0.0f, 3.0f, ANGLE_SP_MAX };
+
+float angle_trim = 0.0f;              /* mechanical balance point offset (deg) */
+float angle_sp   = 0.0f;
+float angle_now  = 0.0f;
+float pos_now    = 0.0f;
+float pos_target = 0.0f;
+float pos_prev   = 0.0f;
+float motor_out  = 0.0f;
+
+#define FALL_ANGLE       35.0f        /* motors off beyond this               */
+#define REARM_ANGLE      3.0f         /* re-enable when back within this      */
+uint8_t ctrl_enable = 1;
+uint8_t armed = 0;
+uint8_t tel_enable = 1;
+uint8_t tel_due = 0;
+
+/* ---------------- UART2 (non-blocking) ---------------- */
+#define TX_BUF_SIZE      512u
+#define CMD_LEN          48u
+static uint8_t  tx_buf[TX_BUF_SIZE];
+static volatile uint16_t tx_head = 0, tx_tail = 0, tx_chunk = 0;
+static volatile uint8_t  tx_busy = 0;
+volatile uint32_t tx_dropped = 0;
+
+static uint8_t  rx_byte;
+static char     rx_line[CMD_LEN];
+static uint8_t  rx_idx = 0;
+static char     cmd_buf[CMD_LEN];
+static volatile uint8_t cmd_ready = 0;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -103,37 +158,42 @@ static void MX_USART2_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-char buf[4];
-
+/* ======================= Motor (L298N, soft PWM on IN1..IN4) ======================= */
+/* PB12/PB13 = motor1 IN1/IN2, PB14/PB15 = motor2 IN3/IN4. ENA/ENB tied high. */
 void Motor_Set(int16_t motor1, int16_t motor2)
 {
     if (motor1 > 100) motor1 = 100;
     if (motor1 < -100) motor1 = -100;
-
     if (motor2 > 100) motor2 = 100;
     if (motor2 < -100) motor2 = -100;
 
-    motor1_dir = (motor1 > 0) ? 1 :
-                 (motor1 < 0) ? -1 : 0;
+    uint8_t t1 = (uint8_t)(((motor1 >= 0) ? motor1 : -motor1) * PWM_STEPS / 100);
+    uint8_t t2 = (uint8_t)(((motor2 >= 0) ? motor2 : -motor2) * PWM_STEPS / 100);
 
-    motor2_dir = (motor2 > 0) ? 1 :
-                 (motor2 < 0) ? -1 : 0;
+    /* thresholds first, then direction (ISR reads both) */
+    motor1_thr = t1;
+    motor2_thr = t2;
+    motor1_dir = (motor1 > 0) ? 1 : (motor1 < 0) ? -1 : 0;
+    motor2_dir = (motor2 > 0) ? 1 : (motor2 < 0) ? -1 : 0;
+}
 
-    motor1_duty = (motor1 >= 0) ? motor1 : -motor1;
-    motor2_duty = (motor2 >= 0) ? motor2 : -motor2;
+static int16_t Apply_Deadzone(float u)
+{
+    if (u > -0.5f && u < 0.5f) return 0;
+    float a = fabsf(u);
+    a = motor_dz + a * (100.0f - motor_dz) / 100.0f;
+    if (a > 100.0f) a = 100.0f;
+    return (u > 0.0f) ? (int16_t)a : -(int16_t)a;
 }
 
 void Read_Encoder(void)
 {
-    int16_t current1;
-    int16_t current2;
+    int16_t current1 = (int16_t)__HAL_TIM_GET_COUNTER(&htim2);
+    int16_t current2 = (int16_t)__HAL_TIM_GET_COUNTER(&htim3);
 
-    current1 = (int16_t)__HAL_TIM_GET_COUNTER(&htim2);
-    current2 = (int16_t)__HAL_TIM_GET_COUNTER(&htim3);
-
-    // Calculate count differences, including counter overflow
-    encoder1_delta = current1 - encoder1_previous;
-    encoder2_delta = current2 - encoder2_previous;
+    // Count difference, int16 arithmetic handles counter overflow
+    encoder1_delta = (int16_t)(current1 - encoder1_previous);
+    encoder2_delta = (int16_t)(current2 - encoder2_previous);
 
     encoder1_previous = current1;
     encoder2_previous = current2;
@@ -141,41 +201,313 @@ void Read_Encoder(void)
     encoder1_count -= encoder1_delta;
     encoder2_count += encoder2_delta;
 }
-#define ENCODER_CPR  1.0f  // Phải thay bằng CPR thực tế
+#define ENCODER_CPR  1.0f  // Replace with real CPR
 
 void Calculate_RPM(void)
 {
-    const float dt = 0.005f; // 5 ms
-
-    rpm1 = (encoder1_delta * 60.0f) / (ENCODER_CPR * dt);
-    rpm2 = (encoder2_delta * 60.0f) / (ENCODER_CPR * dt);
+    rpm1 = (encoder1_delta * 60.0f) / (ENCODER_CPR * ANGLE_DT);
+    rpm2 = (encoder2_delta * 60.0f) / (ENCODER_CPR * ANGLE_DT);
 }
+
+/* ======================= PID ======================= */
+/* out = kp*err + I - kd*meas_dot   (derivative on measurement, no kick on setpoint change) */
+static float PID_Update(PID_t *p, float err, float meas_dot, float dt)
+{
+    p->integ += p->ki * err * dt;
+    if (p->integ >  p->i_max) p->integ =  p->i_max;
+    if (p->integ < -p->i_max) p->integ = -p->i_max;
+
+    float out = p->kp * err + p->integ - p->kd * meas_dot;
+    if (out >  p->out_max) out =  p->out_max;
+    if (out < -p->out_max) out = -p->out_max;
+    return out;
+}
+
+/* ======================= UART2 non-blocking TX / RX ======================= */
+static void Uart_Kick(void)   /* start next TX chunk if idle; call with USART2 IRQ masked or from its ISR */
+{
+    if (tx_busy || tx_head == tx_tail) return;
+    uint16_t chunk = (tx_head > tx_tail) ? (uint16_t)(tx_head - tx_tail)
+                                         : (uint16_t)(TX_BUF_SIZE - tx_tail);
+    tx_chunk = chunk;
+    tx_busy = 1;
+    if (HAL_UART_Transmit_IT(&huart2, &tx_buf[tx_tail], chunk) != HAL_OK)
+        tx_busy = 0;
+}
+
+static void Uart_Write(const char *s, uint16_t len)   /* never blocks; drops if buffer full */
+{
+    HAL_NVIC_DisableIRQ(USART2_IRQn);
+    for (uint16_t i = 0; i < len; i++)
+    {
+        uint16_t next = (uint16_t)((tx_head + 1u) % TX_BUF_SIZE);
+        if (next == tx_tail) { tx_dropped += (uint32_t)(len - i); break; }
+        tx_buf[tx_head] = (uint8_t)s[i];
+        tx_head = next;
+    }
+    Uart_Kick();
+    HAL_NVIC_EnableIRQ(USART2_IRQn);
+}
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART2)
+    {
+        tx_tail = (uint16_t)((tx_tail + tx_chunk) % TX_BUF_SIZE);
+        tx_busy = 0;
+        Uart_Kick();
+    }
+}
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART2)
+    {
+        char c = (char)rx_byte;
+        if (c == '\n' || c == '\r')
+        {
+            if (rx_idx > 0 && !cmd_ready)
+            {
+                rx_line[rx_idx] = 0;
+                memcpy(cmd_buf, rx_line, rx_idx + 1u);
+                cmd_ready = 1;
+            }
+            rx_idx = 0;
+        }
+        else if (rx_idx < CMD_LEN - 1u)
+        {
+            rx_line[rx_idx++] = c;
+        }
+        else
+        {
+            rx_idx = 0;   /* line too long -> discard */
+        }
+        HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+    }
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART2)
+    {
+        HAL_UART_Receive_IT(&huart2, &rx_byte, 1);   /* recover from overrun/noise */
+    }
+}
+
+void USART2_IRQHandler(void)
+{
+    HAL_UART_IRQHandler(&huart2);
+}
+
+/* float -> text without needing printf %f (newlib-nano) */
+static int Fmt_F(char *d, size_t n, float v, int dec)
+{
+    static const int32_t p10[] = {1, 10, 100, 1000, 10000, 100000};
+    int32_t sc = p10[dec];
+    int neg = (v < 0.0f);
+    float a = neg ? -v : v;
+    int32_t x = (int32_t)(a * (float)sc + 0.5f);
+    if (dec == 0) return snprintf(d, n, "%s%ld", neg ? "-" : "", (long)x);
+    return snprintf(d, n, "%s%ld.%0*ld", neg ? "-" : "", (long)(x / sc), dec, (long)(x % sc));
+}
+
+/* ======================= Tuning commands over UART2 =======================
+ *  ap= ai= ad=   angle  PID  (inner, 200 Hz)
+ *  pp= pi= pd=   position PID (outer, 20 Hz)
+ *  trim=         angle offset (deg)       tp= position target (encoder counts)
+ *  dz=           motor dead-zone (%)
+ *  en=0/1        enable control           tel=0/1  telemetry on/off
+ *  ?             print all parameters
+ */
+typedef struct { const char *key; float *ptr; float lo, hi; } Param_t;
+static const Param_t params[] = {
+    { "ap",   &pid_ang.kp, -500.0f, 500.0f },
+    { "ai",   &pid_ang.ki, -500.0f, 500.0f },
+    { "ad",   &pid_ang.kd, -500.0f, 500.0f },
+    { "pp",   &pid_pos.kp,  -10.0f,  10.0f },
+    { "pi",   &pid_pos.ki,  -10.0f,  10.0f },
+    { "pd",   &pid_pos.kd,  -10.0f,  10.0f },
+    { "trim", &angle_trim,  -30.0f,  30.0f },
+    { "tp",   &pos_target, -1e7f,   1e7f   },
+    { "dz",   &motor_dz,     0.0f,   60.0f },
+};
+#define N_PARAMS (sizeof(params) / sizeof(params[0]))
+
+static void Print_Params(void)
+{
+    char b[220];
+    int n = 0;
+    for (unsigned i = 0; i < N_PARAMS && n < (int)sizeof(b) - 24; i++)
+    {
+        n += snprintf(b + n, sizeof(b) - n, "%s=", params[i].key);
+        n += Fmt_F(b + n, sizeof(b) - n, *params[i].ptr, 4);
+        n += snprintf(b + n, sizeof(b) - n, " ");
+    }
+    n += snprintf(b + n, sizeof(b) - n, "en=%u tel=%u\r\n", ctrl_enable, tel_enable);
+    Uart_Write(b, (uint16_t)n);
+}
+
+static void Cmd_Process(void)
+{
+    if (!cmd_ready) return;
+
+    char *line = cmd_buf;
+    for (char *c = line; *c; c++) *c = (char)tolower((unsigned char)*c);
+
+    if (line[0] == '?')
+    {
+        Print_Params();
+        cmd_ready = 0;
+        return;
+    }
+
+    char *sep = strchr(line, '=');
+    if (!sep) sep = strchr(line, ' ');
+    if (!sep) { Uart_Write("ERR fmt\r\n", 9); cmd_ready = 0; return; }
+    *sep = 0;
+    char *key = line;
+    char *end;
+    float val = strtof(sep + 1, &end);
+    if (end == sep + 1) { Uart_Write("ERR val\r\n", 9); cmd_ready = 0; return; }
+
+    char b[64];
+    int n;
+    uint8_t ok = 0;
+
+    if (strcmp(key, "en") == 0)       { ctrl_enable = (val != 0.0f); ok = 1; }
+    else if (strcmp(key, "tel") == 0) { tel_enable  = (val != 0.0f); ok = 1; }
+    else
+    {
+        for (unsigned i = 0; i < N_PARAMS; i++)
+        {
+            if (strcmp(key, params[i].key) == 0)
+            {
+                if (val < params[i].lo) val = params[i].lo;
+                if (val > params[i].hi) val = params[i].hi;
+                *params[i].ptr = val;
+                if (key[1] == 'i') { pid_ang.integ = 0.0f; pid_pos.integ = 0.0f; }
+                ok = 1;
+                break;
+            }
+        }
+    }
+
+    if (ok)
+    {
+        n = snprintf(b, sizeof(b), "OK %s=", key);
+        n += Fmt_F(b + n, sizeof(b) - n, val, 4);
+        n += snprintf(b + n, sizeof(b) - n, "\r\n");
+    }
+    else
+    {
+        n = snprintf(b, sizeof(b), "ERR key\r\n");
+    }
+    Uart_Write(b, (uint16_t)n);
+    cmd_ready = 0;
+}
+
+/* Telemetry CSV @20 Hz:  D,ms,angle,angle_sp,pos,pos_target,motor%,overruns,step_us_max,dropped */
+static void Telemetry_Send(void)
+{
+    char b[120];
+    int n = snprintf(b, sizeof(b), "D,%lu,", (unsigned long)HAL_GetTick());
+    n += Fmt_F(b + n, sizeof(b) - n, angle_now, 2);  b[n++] = ',';
+    n += Fmt_F(b + n, sizeof(b) - n, angle_sp, 2);   b[n++] = ',';
+    n += Fmt_F(b + n, sizeof(b) - n, pos_now, 0);    b[n++] = ',';
+    n += Fmt_F(b + n, sizeof(b) - n, pos_target, 0); b[n++] = ',';
+    n += Fmt_F(b + n, sizeof(b) - n, motor_out, 1);
+    n += snprintf(b + n, sizeof(b) - n, ",%lu,%lu,%lu\r\n",
+                  (unsigned long)ctrl_overrun, (unsigned long)step_us_max,
+                  (unsigned long)tx_dropped);
+    Uart_Write(b, (uint16_t)n);
+}
+
+/* ======================= Control step (runs in main loop, paced by TIM4 flags) ======================= */
+static void Control_Step(uint8_t run_pos)
+{
+    uint32_t t0 = DWT->CYCCNT;
+
+    MPU6050_Read_All(&hi2c1, &MPU6050);
+    angle_now = (float)MPU6050.AnglePitch - angle_trim;
+    float rate = (float)MPU6050.Gy;                 /* deg/s, d(pitch)/dt */
+
+    Read_Encoder();
+    Calculate_RPM();
+    pos_now = 0.5f * (float)(encoder1_count + encoder2_count);
+
+    float aabs = fabsf(angle_now);
+    if (!ctrl_enable || aabs > FALL_ANGLE)
+    {
+        armed = 0;
+    }
+    else if (!armed && aabs < REARM_ANGLE)
+    {
+        armed = 1;                                   /* robot is upright: start balancing here */
+        pid_ang.integ = 0.0f;
+        pid_pos.integ = 0.0f;
+        pos_target = pos_now;
+        pos_prev = pos_now;
+        angle_sp = 0.0f;
+    }
+
+    if (!armed)
+    {
+        Motor_Set(0, 0);
+        motor_out = 0.0f;
+        pos_prev = pos_now;
+        angle_sp = 0.0f;
+    }
+    else
+    {
+        /* ---- outer loop 20 Hz: position -> angle setpoint ---- */
+        if (run_pos)
+        {
+            float vel = (pos_now - pos_prev) / POS_DT;   /* counts/s */
+            pos_prev = pos_now;
+            angle_sp = PID_Update(&pid_pos, pos_target - pos_now, vel, POS_DT);
+        }
+
+        /* ---- inner loop 200 Hz: angle -> motor ---- */
+        motor_out = PID_Update(&pid_ang, angle_sp - angle_now, rate, ANGLE_DT);
+        int16_t m = Apply_Deadzone(motor_out);
+        Motor_Set(MOTOR1_SIGN * m, MOTOR2_SIGN * m);
+    }
+
+    if (run_pos) tel_due = 1;
+
+    step_us = (DWT->CYCCNT - t0) / (SystemCoreClock / 1000000u);
+    if (step_us > step_us_max) step_us_max = step_us;
+}
+
+/* ======================= TIM4 @40 kHz: soft PWM + scheduler ======================= */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance == TIM4)
     {
-        pwm_counter++;
+        /* ---- soft PWM ---- */
+        if (++pwm_counter >= PWM_STEPS) pwm_counter = 0;
 
-        if (pwm_counter >= 20)
-            pwm_counter = 0;
+        uint32_t on = 0;
+        if (pwm_counter < motor1_thr)
+            on |= (motor1_dir > 0) ? GPIO_PIN_12 : (motor1_dir < 0) ? GPIO_PIN_13 : 0u;
+        if (pwm_counter < motor2_thr)
+            on |= (motor2_dir > 0) ? GPIO_PIN_14 : (motor2_dir < 0) ? GPIO_PIN_15 : 0u;
+        /* one atomic write: set the active pins, reset the others (PB12..15) */
+        GPIOB->BSRR = on | ((~on & 0xF000u) << 16);
 
-        // Motor 1
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12,
-            (motor1_dir == 1 && pwm_counter < motor1_duty / 5)
-            ? GPIO_PIN_SET : GPIO_PIN_RESET);
-
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_13,
-            (motor1_dir == -1 && pwm_counter < motor1_duty / 5)
-            ? GPIO_PIN_SET : GPIO_PIN_RESET);
-
-        // Motor 2
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14,
-            (motor2_dir == 1 && pwm_counter < motor2_duty / 5)
-            ? GPIO_PIN_SET : GPIO_PIN_RESET);
-
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_15,
-            (motor2_dir == -1 && pwm_counter < motor2_duty / 5)
-            ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        /* ---- 200 Hz / 20 Hz scheduler ---- */
+        if (++sched_cnt >= TICKS_PER_CTRL)
+        {
+            sched_cnt = 0;
+            tick_count++;
+            if (tick_flags & 1u) ctrl_overrun++;     /* previous step still pending */
+            tick_flags |= 1u;
+            if (++pos_div >= POS_DIV)
+            {
+                pos_div = 0;
+                tick_flags |= 2u;
+            }
+        }
     }
 }
 /* USER CODE END 0 */
@@ -215,42 +547,57 @@ int main(void)
   MX_TIM4_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-//  I2C_Scanner();
-  HAL_TIM_Base_Start_IT(&htim4);
+  /* cycle counter: microsecond timing for the IMU filter and step-time measurement */
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CYCCNT = 0;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 
+  /* Encoders */
   HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
   HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
-  encoder1_previous = 0;
-  encoder2_previous = 0;
-  // Reset encoder counters
   __HAL_TIM_SET_COUNTER(&htim2, 0);
   __HAL_TIM_SET_COUNTER(&htim3, 0);
-  // Initialize MPU6050
-  check_status = 1;
+  encoder1_previous = 0;
+  encoder2_previous = 0;
 
-//  while (check_status == 1)
-//  {
+  /* MPU6050 */
   check_status = MPU6050_Init(&hi2c1);
-  uint32_t control_tick = 0;
-//  }
-  char uart_buf[150];
+
+  /* UART2: interrupt driven TX (ring buffer) + RX line parser */
+  HAL_NVIC_SetPriority(USART2_IRQn, 1, 0);   /* below TIM4 (prio 0) */
+  HAL_NVIC_EnableIRQ(USART2_IRQn);
+  HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+  Uart_Write("\r\nBalance robot ready. '?' = list params\r\n", 42);
+
+  /* TIM4 -> 40 kHz (25 us). If you regenerate with CubeMX set TIM4 Period = 24 there. */
+  __HAL_TIM_SET_AUTORELOAD(&htim4, TIM4_ARR);
+  HAL_TIM_Base_Start_IT(&htim4);             /* start last: begins soft PWM + 200/20 Hz ticks */
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-	  uint32_t now = HAL_GetTick();
-	  if ((uint32_t)(now - control_tick) >= 5)
+	  /* take the pending tick flags atomically */
+	  __disable_irq();
+	  uint8_t flags = tick_flags;
+	  tick_flags = 0;
+	  __enable_irq();
+
+	  if (flags & 1u)
 	  {
-		  control_tick =HAL_GetTick();
-
-		  MPU6050_Read_All(&hi2c1, &MPU6050);
-
-		  pitch = MPU6050.AnglePitch;
-		  roll  = MPU6050.AngleRoll;
-
-		  Read_Encoder();
+		  /* 200 Hz angle loop; bit1 additionally = 20 Hz position loop */
+		  Control_Step((flags & 2u) ? 1u : 0u);
+	  }
+	  else
+	  {
+		  /* idle time between control ticks: serial work only */
+		  Cmd_Process();
+		  if (tel_due)
+		  {
+			  tel_due = 0;
+			  if (tel_enable) Telemetry_Send();
+		  }
 	  }
     /* USER CODE END WHILE */
 

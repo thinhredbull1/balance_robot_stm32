@@ -178,11 +178,12 @@ void MPU6050_Read_All(I2C_HandleTypeDef *I2Cx, MPU6050_t *DataStruct)
     DataStruct->Gz = DataStruct->Gyro_Z_RAW / 131.0f;
 
     // Calculate dt
-    static uint32_t lastTime = 0;
-    uint32_t currentTime = HAL_GetTick();
+    // Microsecond-accurate dt from the DWT cycle counter (enabled in main.c)
+    static uint32_t lastCycles = 0;
+    uint32_t currentCycles = DWT->CYCCNT;
 
-    float dt = (currentTime - lastTime) / 1000.0f;
-    lastTime = currentTime;
+    float dt = (float)(currentCycles - lastCycles) / (float)SystemCoreClock;
+    lastCycles = currentCycles;
 
     // Avoid abnormal dt on first reading
     if (dt <= 0.0f || dt > 0.1f)
