@@ -74,7 +74,7 @@ volatile uint32_t tick_count = 0;
 uint32_t step_us = 0, step_us_max = 0;
 
 /* ---------------- Motor ---------------- */
-#define MOTOR1_SIGN      (1)          /* flip to -1 if a wheel spins backwards */
+#define MOTOR1_SIGN      (-1)          /* flip to -1 if a wheel spins backwards */
 #define MOTOR2_SIGN      (1)
 float motor_dz = 0.0f;                /* dead-zone compensation, % (tune: dz=) */
 
@@ -87,14 +87,16 @@ typedef struct {
 } PID_t;
 
 /* inner: angle (deg) -> motor % ; derivative uses gyro rate directly */
-PID_t pid_ang = { 8.0f, 0.0f, 0.3f, 0.0f, 30.0f, 100.0f };
-/* outer: position (encoder counts) -> angle setpoint (deg); D uses velocity */
+PID_t pid_ang = { 45.0f, 30.0f, 1.9f, 0.0f, 40.0f, 100.0f };
+/* outer: position (encoder 0125366+35201counts) -> angle setpoint (deg); D uses velocity */
 #define ANGLE_SP_MAX     8.0f
 PID_t pid_pos = { 0.0f, 0.0f, 0.0f, 0.0f, 3.0f, ANGLE_SP_MAX };
 
 float angle_trim = 0.0f;              /* mechanical balance point offset (deg) */
+float angle_balance=0.7f;
 float angle_sp   = 0.0f;
 float angle_now  = 0.0f;
+float last_angle  = 0.0f;
 float pos_now    = 0.0f;
 float pos_target = 0.0f;
 float pos_prev   = 0.0f;
@@ -429,8 +431,10 @@ static void Control_Step(uint8_t run_pos)
     uint32_t t0 = DWT->CYCCNT;
 
     MPU6050_Read_All(&hi2c1, &MPU6050);
-    angle_now = (float)MPU6050.AnglePitch - angle_trim;
-    float rate = (float)MPU6050.Gy;                 /* deg/s, d(pitch)/dt */
+    angle_now = (float)MPU6050.AngleRoll - angle_trim;
+    float rate = (float)MPU6050.Gx;                 /* deg/s, d(pitch)/dt */
+//    float rate =  angle_now-last_angle;
+    last_angle=angle_now;
 
     Read_Encoder();
     Calculate_RPM();
@@ -448,7 +452,7 @@ static void Control_Step(uint8_t run_pos)
         pid_pos.integ = 0.0f;
         pos_target = pos_now;
         pos_prev = pos_now;
-        angle_sp = 0.0f;
+        angle_sp =angle_balance;
     }
 
     if (!armed)
@@ -456,7 +460,7 @@ static void Control_Step(uint8_t run_pos)
         Motor_Set(0, 0);
         motor_out = 0.0f;
         pos_prev = pos_now;
-        angle_sp = 0.0f;
+        angle_sp = angle_balance;
     }
     else
     {
@@ -465,7 +469,7 @@ static void Control_Step(uint8_t run_pos)
         {
             float vel = (pos_now - pos_prev) / POS_DT;   /* counts/s */
             pos_prev = pos_now;
-            angle_sp = PID_Update(&pid_pos, pos_target - pos_now, vel, POS_DT);
+            angle_sp = PID_Update(&pid_pos, pos_target - pos_now, vel, POS_DT)+angle_balance;
         }
 
         /* ---- inner loop 200 Hz: angle -> motor ---- */
@@ -581,6 +585,7 @@ int main(void)
   /* TIM4 -> 40 kHz (25 us). If you regenerate with CubeMX set TIM4 Period = 24 there. */
   __HAL_TIM_SET_AUTORELOAD(&htim4, TIM4_ARR);
   HAL_TIM_Base_Start_IT(&htim4);             /* start last: begins soft PWM + 200/20 Hz ticks */
+  uint8_t count_now=0;
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -605,7 +610,13 @@ int main(void)
 		  if (tel_due)
 		  {
 			  tel_due = 0;
-			  if (tel_enable) Telemetry_Send();
+        count_now++;
+        if(count_now>=10)
+        {
+          count_now=0;
+           if (tel_enable) Telemetry_Send();
+        }
+			 
 		  }
 	  }
     /* USER CODE END WHILE */
