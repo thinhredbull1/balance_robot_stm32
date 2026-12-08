@@ -45,17 +45,17 @@ float rpm1 = 0.0f;
 float rpm2 = 0.0f;
 
 /* ---------------- Timing ----------------
- * TIM4 runs at 40 kHz (25 us). It does 3 jobs:
- *   1) software PWM for L298N IN1..IN4  (40 steps -> 1 kHz PWM, 2.5 % resolution)
+ * TIM4 runs at 100 kHz (10 us). It does 3 jobs:
+ *   1) software PWM for L298N IN1..IN4  (100 steps -> 1 kHz PWM, 1 % resolution)
  *   2) 200 Hz tick  -> angle loop   (every 200 TIM4 ticks = 5 ms)
  *   3) 20  Hz tick  -> position loop (every 10th angle tick = 50 ms)
  * The ticks come from the hardware timer, NOT from HAL_GetTick/UART, so UART
  * traffic can never shift the loop period. The heavy work (I2C, PID, printf) is
  * done in main loop, UART uses interrupts + ring buffer so it never blocks.
  */
-#define PWM_STEPS        40u      /* TIM4 ticks per PWM period            */
-#define TIM4_ARR         24u      /* (71+1)*(24+1)/72MHz = 25 us          */
-#define TICKS_PER_CTRL   200u     /* 200 * 25 us = 5 ms  -> 200 Hz        */
+#define PWM_STEPS        100u     /* TIM4 ticks per PWM period            */
+#define TIM4_ARR         9u       /* (71+1)*(9+1)/72MHz = 10 us -> 100 kHz */
+#define TICKS_PER_CTRL   500u     /* 500 * 10 us = 5 ms  -> 200 Hz        */
 #define POS_DIV          10u      /* 200 Hz / 10 = 20 Hz                  */
 #define ANGLE_DT         0.005f
 #define POS_DT           0.050f
@@ -87,7 +87,7 @@ typedef struct {
 } PID_t;
 
 /* inner: angle (deg) -> motor % ; derivative uses gyro rate directly */
-PID_t pid_ang = { 45.0f, 30.0f, 1.9f, 0.0f, 40.0f, 100.0f };
+PID_t pid_ang = { 45.0f, 5.0f, 10.9f, 0.0f, 40.0f, 100.0f };
 /* outer: position (encoder 0125366+35201counts) -> angle setpoint (deg); D uses velocity */
 #define ANGLE_SP_MAX     8.0f
 PID_t pid_pos = { 0.0f, 0.0f, 0.0f, 0.0f, 3.0f, ANGLE_SP_MAX };
@@ -108,6 +108,19 @@ uint8_t ctrl_enable = 1;
 uint8_t armed = 0;
 uint8_t tel_enable = 1;
 uint8_t tel_due = 0;
+
+/* ---------------- Remote drive (from ESP32/Blynk) ----------------
+ * f/b/l/r/s commands must be refreshed (ESP32 resends every ~100 ms while a
+ * button is held); if nothing arrives for DRIVE_TIMEOUT_MS the robot stops.
+ */
+#define DRIVE_TIMEOUT_MS 500u
+int8_t   drive_dir  = 0;              /* +1 forward, -1 backward, 0 none      */
+int8_t   turn_dir   = 0;              /* +1 right,   -1 left,     0 none      */
+float    drive_speed = 300.0f;        /* position target speed, counts/s (spd=) */
+float    drive_lead  = 400.0f;        /* max target lead ahead of robot, counts (lead=) */
+float    turn_pwr    = 12.0f;         /* differential motor %, turn (tpw=)    */
+uint32_t drive_last_ms = 0;
+static int8_t last_drive_dir = 0;
 
 /* ---------------- UART2 (non-blocking) ---------------- */
 #define TX_BUF_SIZE      512u
@@ -333,6 +346,9 @@ static const Param_t params[] = {
     { "trim", &angle_trim,  -30.0f,  30.0f },
     { "tp",   &pos_target, -1e7f,   1e7f   },
     { "dz",   &motor_dz,     0.0f,   60.0f },
+    { "spd",  &drive_speed,  0.0f, 5000.0f },
+    { "lead", &drive_lead,   0.0f, 5000.0f },
+    { "tpw",  &turn_pwr,     0.0f,   40.0f },
 };
 #define N_PARAMS (sizeof(params) / sizeof(params[0]))
 
@@ -362,6 +378,26 @@ static void Cmd_Process(void)
         Print_Params();
         cmd_ready = 0;
         return;
+    }
+
+    /* ---- argument-less motion commands: f b l r s rp ---- */
+    if (!strchr(line, '=') && !strchr(line, ' '))
+    {
+        uint8_t hit = 1;
+        if      (strcmp(line, "f") == 0) { drive_dir =  1; drive_last_ms = HAL_GetTick(); }
+        else if (strcmp(line, "b") == 0) { drive_dir = -1; drive_last_ms = HAL_GetTick(); }
+        else if (strcmp(line, "l") == 0) { turn_dir  = -1; drive_last_ms = HAL_GetTick(); }
+        else if (strcmp(line, "r") == 0) { turn_dir  =  1; drive_last_ms = HAL_GetTick(); }
+        else if (strcmp(line, "s") == 0) { drive_dir = 0; turn_dir = 0; pos_target = pos_now; }
+        else if (strcmp(line, "rp") == 0)   /* reset position: current spot becomes 0 */
+        {
+            encoder1_count = 0; encoder2_count = 0;
+            pos_now = 0.0f; pos_prev = 0.0f; pos_target = 0.0f;
+            pid_pos.integ = 0.0f;
+            drive_dir = 0; turn_dir = 0;
+        }
+        else hit = 0;
+        if (hit) { Uart_Write("OK\r\n", 4); cmd_ready = 0; return; }
     }
 
     char *sep = strchr(line, '=');
@@ -467,6 +503,25 @@ static void Control_Step(uint8_t run_pos)
         /* ---- outer loop 20 Hz: position -> angle setpoint ---- */
         if (run_pos)
         {
+            /* remote drive: move the position target; stop on link loss */
+            if ((drive_dir || turn_dir) && (HAL_GetTick() - drive_last_ms) > DRIVE_TIMEOUT_MS)
+            {
+                drive_dir = 0; turn_dir = 0;
+                pos_target = pos_now;
+            }
+            if (drive_dir)
+            {
+                pos_target += (float)drive_dir * drive_speed * POS_DT;
+                float lead = pos_target - pos_now;
+                if (lead >  drive_lead) pos_target = pos_now + drive_lead;
+                if (lead < -drive_lead) pos_target = pos_now - drive_lead;
+            }
+            else if (last_drive_dir)
+            {
+                pos_target = pos_now;                    /* released: hold here */
+            }
+            last_drive_dir = drive_dir;
+
             float vel = (pos_now - pos_prev) / POS_DT;   /* counts/s */
             pos_prev = pos_now;
             angle_sp = PID_Update(&pid_pos, pos_target - pos_now, vel, POS_DT)+angle_balance;
@@ -475,7 +530,8 @@ static void Control_Step(uint8_t run_pos)
         /* ---- inner loop 200 Hz: angle -> motor ---- */
         motor_out = PID_Update(&pid_ang, angle_sp - angle_now, rate, ANGLE_DT);
         int16_t m = Apply_Deadzone(motor_out);
-        Motor_Set(MOTOR1_SIGN * m, MOTOR2_SIGN * m);
+        int16_t t = (int16_t)(turn_dir * turn_pwr);      /* differential: +right */
+        Motor_Set(MOTOR1_SIGN * (m + t), MOTOR2_SIGN * (m - t));
     }
 
     if (run_pos) tel_due = 1;
@@ -484,10 +540,9 @@ static void Control_Step(uint8_t run_pos)
     if (step_us > step_us_max) step_us_max = step_us;
 }
 
-/* ======================= TIM4 @40 kHz: soft PWM + scheduler ======================= */
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+/* ======================= TIM4 @100 kHz: soft PWM + scheduler ======================= */
+void Soft_PWM_Tick(void)   /* called directly from TIM4_IRQHandler (no HAL overhead) */
 {
-    if (htim->Instance == TIM4)
     {
         /* ---- soft PWM ---- */
         if (++pwm_counter >= PWM_STEPS) pwm_counter = 0;
@@ -610,13 +665,13 @@ int main(void)
 		  if (tel_due)
 		  {
 			  tel_due = 0;
-        count_now++;
-        if(count_now>=10)
-        {
-          count_now=0;
-           if (tel_enable) Telemetry_Send();
-        }
-			 
+			count_now++;
+			if(count_now>=10)
+			{
+			  count_now=0;
+			   if (tel_enable) Telemetry_Send();
+			}
+
 		  }
 	  }
     /* USER CODE END WHILE */
@@ -818,7 +873,7 @@ static void MX_TIM4_Init(void)
   htim4.Instance = TIM4;
   htim4.Init.Prescaler = 71;
   htim4.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim4.Init.Period = 49;
+  htim4.Init.Period = 24;
   htim4.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim4.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim4) != HAL_OK)

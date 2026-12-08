@@ -51,6 +51,7 @@
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+extern void Soft_PWM_Tick(void);
 
 /* USER CODE END 0 */
 
@@ -206,7 +207,11 @@ void TIM4_IRQHandler(void)
   /* USER CODE BEGIN TIM4_IRQn 0 */
 
   /* USER CODE END TIM4_IRQn 0 */
-  HAL_TIM_IRQHandler(&htim4);
+  if (__HAL_TIM_GET_FLAG(&htim4, TIM_FLAG_UPDATE))
+  {
+    __HAL_TIM_CLEAR_IT(&htim4, TIM_IT_UPDATE);
+    Soft_PWM_Tick();
+  }
   /* USER CODE BEGIN TIM4_IRQn 1 */
 
   /* USER CODE END TIM4_IRQn 1 */
